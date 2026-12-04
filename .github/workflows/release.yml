@@ -19,14 +19,10 @@ concurrency:
 permissions:
   contents: read
 
-env:
-  REGISTRY: ghcr.io
-  IMAGE_NAME: ${{ github.repository }}
-
 jobs:
   build-and-push:
     name: Build and Push to Container Registry
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     permissions:
       contents: read
       packages: write  # required for publishing artifacts
@@ -45,7 +41,7 @@ jobs:
     - name: Log in to GitHub Container Registry
       uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550  # v4.8.0
       with:
-        registry: ${{ env.REGISTRY }}
+        registry: ghcr.io
         username: ${{ github.actor }}
         password: ${{ secrets.GITHUB_TOKEN }}
 
@@ -65,8 +61,7 @@ jobs:
       uses: docker/bake-action@59cb1203cd42bcefd40a1b6d73b589e48c86040e  # v7.5.0
       with:
         files: docker-bake.hcl
+        targets: image-all
         push: true
       env:
-        REGISTRY: ${{ env.REGISTRY }}
-        IMAGE_NAME: ${{ env.IMAGE_NAME }}
-        TAG: ${{ steps.meta.outputs.TAG }}
+        VERSION: ${{ steps.meta.outputs.TAG }}
