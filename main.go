@@ -3,9 +3,8 @@ package main
 import (
 	"flag"
 	"fmt"
-	"net/http"
 	"os"
-	"time"
+	"strings"
 
 	"k8s.io/apimachinery/pkg/runtime"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
@@ -17,6 +16,8 @@ import (
 	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
 
 	"github.com/cilindrox/probe-controller/controllers"
+	"github.com/cilindrox/probe-controller/internal/probe"
+	"github.com/cilindrox/probe-controller/internal/provider"
 )
 
 var (
@@ -35,12 +36,14 @@ func main() {
 	var apiURL string
 	var metricsAddr string
 	var probeAddr string
+	var providerName string
 	var enableLeaderElection bool
 	var showVersion bool
 
 	flag.StringVar(&apiURL, "api-url", "", "External API URL.")
 	flag.StringVar(&metricsAddr, "metrics-bind-address", ":8080", "The address the metric endpoint binds to.")
 	flag.StringVar(&probeAddr, "health-probe-bind-address", ":8081", "The address the probe endpoint binds to.")
+	flag.StringVar(&providerName, "provider", provider.Names()[0], "Uptime provider: "+strings.Join(provider.Names(), ", ")+".")
 	flag.BoolVar(&enableLeaderElection, "leader-elect", false, "Enable leader election for controller manager.")
 	flag.BoolVar(&showVersion, "version", false, "Print version and exit.")
 	flag.Parse()
@@ -77,12 +80,19 @@ func main() {
 
 	apiToken := os.Getenv("EXTERNAL_API_TOKEN")
 
+	p, err := provider.New(providerName, probe.Config{
+		BaseURL: apiURL,
+		Token:   apiToken,
+	})
+	if err != nil {
+		setupLog.Error(err, "invalid probe provider config")
+		os.Exit(2)
+	}
+
 	// Register the HTTPRouteWatcher reconciler
 	if err = (&controllers.HTTPRouteWatcher{
-		Client:         mgr.GetClient(),
-		ExternalAPIURL: apiURL,
-		APIToken:       apiToken,
-		HTTPClient:     &http.Client{Timeout: 10 * time.Second},
+		Client:   mgr.GetClient(),
+		Provider: p,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "unable to create controller", "controller", "HTTPRoute")
 		os.Exit(1)
