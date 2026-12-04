@@ -1,48 +1,42 @@
 package controllers
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
-	"net/http"
 	"time"
 
+	"k8s.io/apimachinery/pkg/api/equality"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/event"
+	"sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
+
+	"github.com/cilindrox/probe-controller/internal/probe"
 )
 
 const (
-	triggerAnnotation  = "probe-controller.local/register"
-	checksumAnnotation = "probe-controller.local/checksum"
-	finalizerName      = "probe-controller.local/finalizer"
-
-	eventCreated = "CREATED"
-	eventUpdated = "UPDATED"
-	eventDeleted = "DELETED"
+	triggerAnnotation    = "probe-controller.local/register"
+	checksumAnnotation   = "probe-controller.local/checksum"
+	externalIDAnnotation = "probe-controller.local/external-id"
+	providerAnnotation   = "probe-controller.local/provider"
+	finalizerName        = "probe-controller.local/finalizer"
 )
 
 type HTTPRouteWatcher struct {
 	client.Client
-	ExternalAPIURL string
-	APIToken       string
-	HTTPClient     *http.Client
-}
-
-type WebhookPayload struct {
-	Event     string               `json:"event"`
-	Name      string               `json:"name"`
-	Namespace string               `json:"namespace"`
-	Hostnames []gatewayv1.Hostname `json:"hostnames,omitempty"`
+	Provider probe.Provider
 }
 
 func (r *HTTPRouteWatcher) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
+	logger := log.FromContext(ctx)
+
 	var route gatewayv1.HTTPRoute
 	if err := r.Get(ctx, req.NamespacedName, &route); err != nil {
 		return ctrl.Result{}, client.IgnoreNotFound(err)
@@ -53,13 +47,7 @@ func (r *HTTPRouteWatcher) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 	// Delete
 	if !route.DeletionTimestamp.IsZero() {
 		if controllerutil.ContainsFinalizer(&route, finalizerName) {
-			payload := WebhookPayload{
-				Event:     "DELETED",
-				Name:      route.Name,
-				Namespace: route.Namespace,
-			}
-			if err := r.callExternalAPI(ctx, payload); err != nil {
-				// TODO(gfestari): backoff retry with until external cleanup succeeds
+			if err := r.deleteProbe(ctx, &route); err != nil {
 				return ctrl.Result{}, err
 			}
 
@@ -75,16 +63,13 @@ func (r *HTTPRouteWatcher) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 	// If annotation was removed, clean up the finalizer
 	if route.Annotations[triggerAnnotation] != "true" {
 		if controllerutil.ContainsFinalizer(&route, finalizerName) {
-			payload := WebhookPayload{
-				Event:     eventDeleted,
-				Name:      route.Name,
-				Namespace: route.Namespace,
-			}
-			if err := r.callExternalAPI(ctx, payload); err != nil {
+			if err := r.deleteProbe(ctx, &route); err != nil {
 				return ctrl.Result{}, err
 			}
 			controllerutil.RemoveFinalizer(&route, finalizerName)
 			delete(route.Annotations, checksumAnnotation)
+			delete(route.Annotations, externalIDAnnotation)
+			delete(route.Annotations, providerAnnotation)
 			return ctrl.Result{}, r.Patch(ctx, &route, client.MergeFrom(base))
 		}
 		return ctrl.Result{}, nil
@@ -100,29 +85,35 @@ func (r *HTTPRouteWatcher) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 	}
 
 	// Prevent dupe API calls on status-only updates
-	currentHash, err := computeSpecHash(route.Spec)
+	currentHash, err := computeSpecHash(&route)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
 
+	configChanged := route.Annotations[providerAnnotation] != r.Provider.Fingerprint()
 	lastSyncedHash := route.Annotations[checksumAnnotation]
-	if currentHash == lastSyncedHash {
+	if currentHash == lastSyncedHash && !configChanged {
 		return ctrl.Result{}, nil
 	}
 
-	eventType := eventUpdated
-	if lastSyncedHash == "" {
-		eventType = eventCreated
+	existingID := route.Annotations[externalIDAnnotation]
+	if configChanged {
+		if prev := route.Annotations[providerAnnotation]; prev != "" && existingID != "" {
+			logger.Info("provider changed, existing probe left in place",
+				"previousFingerprint", prev,
+				"previousExternalID", existingID,
+				"currentFingerprint", r.Provider.Fingerprint(),
+			)
+		}
+		existingID = ""
 	}
 
-	payload := WebhookPayload{
-		Event:     eventType,
-		Name:      route.Name,
-		Namespace: route.Namespace,
-		Hostnames: route.Spec.Hostnames,
-	}
-
-	if err := r.callExternalAPI(ctx, payload); err != nil {
+	id, err := r.Provider.Apply(ctx, probeFromRoute(&route), existingID)
+	if err != nil {
+		if errors.Is(err, probe.ErrPermanent) {
+			logger.Error(err, "provider error, retrying later", "provider", r.Provider.Name())
+			return ctrl.Result{RequeueAfter: 5 * time.Minute}, nil
+		}
 		return ctrl.Result{}, err
 	}
 
@@ -131,55 +122,55 @@ func (r *HTTPRouteWatcher) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 		route.Annotations = make(map[string]string)
 	}
 	route.Annotations[checksumAnnotation] = currentHash
+	route.Annotations[providerAnnotation] = r.Provider.Fingerprint()
+	if id != "" {
+		route.Annotations[externalIDAnnotation] = id
+	} else {
+		delete(route.Annotations, externalIDAnnotation)
+	}
 	if err := r.Patch(ctx, &route, client.MergeFrom(base)); err != nil {
 		return ctrl.Result{}, err
 	}
 
+	logger.Info("synced probe", "provider", r.Provider.Name(), "externalID", id)
 	return ctrl.Result{}, nil
 }
 
-func (r *HTTPRouteWatcher) callExternalAPI(ctx context.Context, payload WebhookPayload) error {
-	body, err := json.Marshal(payload)
-	if err != nil {
-		return err
-	}
+func (r *HTTPRouteWatcher) deleteProbe(ctx context.Context, route *gatewayv1.HTTPRoute) error {
+	logger := log.FromContext(ctx)
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, r.ExternalAPIURL, bytes.NewBuffer(body))
-	if err != nil {
-		return err
-	}
-	req.Header.Set("Content-Type", "application/json")
+	stored := route.Annotations[providerAnnotation]
+	id := route.Annotations[externalIDAnnotation]
 
-	if r.APIToken != "" {
-		req.Header.Set("Authorization", "Bearer "+r.APIToken)
-	}
-
-	httpClient := r.HTTPClient
-	if httpClient == nil {
-		httpClient = &http.Client{Timeout: 10 * time.Second}
-	}
-
-	resp, err := httpClient.Do(req)
-	if err != nil {
-		return err
-	}
-	defer func() {
-		_ = resp.Body.Close()
-	}()
-
-	if payload.Event == eventDeleted && (resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusGone) {
+	if stored != "" && stored != r.Provider.Fingerprint() {
+		logger.Info("probe belongs to a previous provider config. skipping delete",
+			"storedFingerprint", stored,
+			"storedExternalID", id,
+			"currentFingerprint", r.Provider.Fingerprint(),
+			"route", client.ObjectKeyFromObject(route))
 		return nil
 	}
 
-	if resp.StatusCode >= 400 {
-		return fmt.Errorf("external api failed with http %d", resp.StatusCode)
+	err := r.Provider.Delete(ctx, probeFromRoute(route), id)
+	switch {
+	case err == nil, errors.Is(err, probe.ErrNotFound):
+		return nil
+	case errors.Is(err, probe.ErrPermanent):
+		logger.Error(err, "provider error, dropping finalizer",
+			"provider", r.Provider.Name(),
+			"route", client.ObjectKeyFromObject(route))
+		return nil
+	default:
+		return err
 	}
-	return nil
 }
 
-// encode payload and return a 16-char hex digest
-func computeSpecHash(spec gatewayv1.HTTPRouteSpec) (string, error) {
-	data, err := json.Marshal(spec)
+// encode HTTPRoute spec and return a 16-char hex digest
+func computeSpecHash(route *gatewayv1.HTTPRoute) (string, error) {
+	data, err := json.Marshal(struct {
+		Spec   gatewayv1.HTTPRouteSpec `json:"spec"`
+		Labels map[string]string       `json:"labels,omitempty"`
+	}{Spec: route.Spec, Labels: route.Labels})
 	if err != nil {
 		return "", fmt.Errorf("failed to marshal HTTPRoute spec: %w", err)
 	}
@@ -224,6 +215,11 @@ func routeEventFilter() predicate.Predicate {
 				return true
 			}
 
+			// label edits don't update generation, but change the checksum
+			if !equality.Semantic.DeepEqual(e.ObjectOld.GetLabels(), e.ObjectNew.GetLabels()) {
+				return true
+			}
+
 			oldTrigger := e.ObjectOld.GetAnnotations()[triggerAnnotation]
 			newTrigger := e.ObjectNew.GetAnnotations()[triggerAnnotation]
 			if oldTrigger != newTrigger {
@@ -245,4 +241,18 @@ func routeEventFilter() predicate.Predicate {
 		},
 	}
 
+}
+
+func probeFromRoute(route *gatewayv1.HTTPRoute) probe.Probe {
+	hosts := make([]string, 0, len(route.Spec.Hostnames))
+	for _, h := range route.Spec.Hostnames {
+		hosts = append(hosts, string(h))
+	}
+	return probe.Probe{
+		Name:      route.Name,
+		Namespace: route.Namespace,
+		Source:    route.Namespace + "/" + route.Name,
+		Hostnames: hosts,
+		Labels:    route.Labels,
+	}
 }

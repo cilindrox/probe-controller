@@ -3,10 +3,12 @@ package controllers
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"sync"
 	"testing"
+	"time"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -20,13 +22,17 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
+
+	"github.com/cilindrox/probe-controller/internal/probe"
+	"github.com/cilindrox/probe-controller/internal/probe/webhook"
 )
 
 type testEnv struct {
 	client         client.Client
 	reconciler     *HTTPRouteWatcher
+	serverURL      string
 	mu             sync.Mutex
-	events         []WebhookPayload
+	events         []webhook.Payload
 	statusCode     int
 	lastAuthHeader string
 }
@@ -50,7 +56,7 @@ func newTestEnv(t *testing.T, objs ...client.Object) *testEnv {
 			return
 		}
 
-		var payload WebhookPayload
+		var payload webhook.Payload
 		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
 			t.Errorf("failed to decode webhook payload: %v", err)
 			w.WriteHeader(http.StatusBadRequest)
@@ -74,20 +80,53 @@ func newTestEnv(t *testing.T, objs ...client.Object) *testEnv {
 		WithObjects(objs...).
 		Build()
 
+	p, err := webhook.New(probe.Config{BaseURL: server.URL})
+	if err != nil {
+		t.Fatalf("failed to build webhook provider: %v", err)
+	}
+	env.serverURL = server.URL
 	env.reconciler = &HTTPRouteWatcher{
-		Client:         env.client,
-		ExternalAPIURL: server.URL,
+		Client:   env.client,
+		Provider: p,
 	}
 
 	return env
 }
 
-func (e *testEnv) recordedEvents() []WebhookPayload {
+func (e *testEnv) recordedEvents() []webhook.Payload {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	out := make([]WebhookPayload, len(e.events))
+	out := make([]webhook.Payload, len(e.events))
 	copy(out, e.events)
 	return out
+}
+
+type stubProvider struct {
+	name      string
+	fp        string
+	applies   int
+	deletes   int
+	lastID    string
+	applyErr  error
+	deleteErr error
+}
+
+func (s *stubProvider) Name() string        { return s.name }
+func (s *stubProvider) Fingerprint() string { return s.fp }
+
+func (s *stubProvider) Apply(_ context.Context, _ probe.Probe, id string) (string, error) {
+	s.applies++
+	s.lastID = id
+	if s.applyErr != nil {
+		return "", s.applyErr
+	}
+	return "id-" + s.name, nil
+}
+
+func (s *stubProvider) Delete(_ context.Context, _ probe.Probe, id string) error {
+	s.deletes++
+	s.lastID = id
+	return s.deleteErr
 }
 
 func TestHTTPRouteWatcher_Lifecycle(t *testing.T) {
@@ -121,7 +160,7 @@ func TestHTTPRouteWatcher_Lifecycle(t *testing.T) {
 	}
 
 	events := env.recordedEvents()
-	if len(events) != 1 || events[0].Event != eventCreated {
+	if len(events) != 1 || events[0].Event != "CREATED" {
 		t.Fatalf("expected 1 CREATED event, got: %+v", events)
 	}
 	if len(events[0].Hostnames) != 1 || events[0].Hostnames[0] != "app.example.com" {
@@ -141,9 +180,8 @@ func TestHTTPRouteWatcher_Lifecycle(t *testing.T) {
 	if _, err := env.reconciler.Reconcile(ctx, req); err != nil {
 		t.Fatalf("status reconcile failed: %v", err)
 	}
-	events = env.recordedEvents()
-	if len(events) != 1 {
-		t.Fatalf("expected no duplicate call on same generation, got %d events", len(events))
+	if n := len(env.recordedEvents()); n != 1 {
+		t.Fatalf("unchanged route re-applied: got %d events, want 1", n)
 	}
 
 	// --- TEST: UPDATE ---
@@ -157,7 +195,7 @@ func TestHTTPRouteWatcher_Lifecycle(t *testing.T) {
 	}
 
 	events = env.recordedEvents()
-	if len(events) != 2 || events[1].Event != eventUpdated {
+	if len(events) != 2 || events[1].Event != "UPDATED" {
 		t.Fatalf("expected UPDATED event, got: %+v", events)
 	}
 	if len(events[1].Hostnames) != 1 || events[1].Hostnames[0] != "www.example.com" {
@@ -175,8 +213,152 @@ func TestHTTPRouteWatcher_Lifecycle(t *testing.T) {
 	}
 
 	events = env.recordedEvents()
-	if len(events) != 3 || events[2].Event != eventDeleted {
+	if len(events) != 3 || events[2].Event != "DELETED" {
 		t.Fatalf("expected DELETED event, got: %+v", events)
+	}
+}
+
+func TestHTTPRouteWatcher_ReappliesOnConfigChange(t *testing.T) {
+	ctx := context.Background()
+	route := &gatewayv1.HTTPRoute{
+		Name:        "cfg",
+		Namespace:   "default",
+		Finalizers:  []string{finalizerName},
+		Annotations: map[string]string{triggerAnnotation: "true"},
+		Spec: gatewayv1.HTTPRouteSpec{
+			Hostnames: []gatewayv1.Hostname{"cfg.example.com"},
+		},
+	}
+
+	env := newTestEnv(t, route)
+	req := ctrl.Request{Name: "cfg", Namespace: "default"}
+
+	stub := &stubProvider{name: "stub", fp: "stub@http://a"}
+	env.reconciler.Provider = stub
+
+	// Initial sync: create, so no id in hand.
+	if _, err := env.reconciler.Reconcile(ctx, req); err != nil {
+		t.Fatalf("initial reconcile: %v", err)
+	}
+	if stub.applies != 1 {
+		t.Fatalf("Apply called %d times on initial sync, want 1", stub.applies)
+	}
+	if stub.lastID != "" {
+		t.Fatalf("initial Apply got id %q, want empty", stub.lastID)
+	}
+
+	// Same spec, same fingerprint: no provider call at all.
+	if _, err := env.reconciler.Reconcile(ctx, req); err != nil {
+		t.Fatalf("steady-state reconcile: %v", err)
+	}
+	if stub.applies != 1 {
+		t.Fatalf("Apply called %d times in steady state, want 1", stub.applies)
+	}
+
+	// Fingerprint change alone must re-apply, and must not leak the previous id.
+	stub.fp = "stub@http://b"
+	if _, err := env.reconciler.Reconcile(ctx, req); err != nil {
+		t.Fatalf("config-change reconcile: %v", err)
+	}
+	if stub.applies != 2 {
+		t.Fatalf("Apply called %d times after config change, want 2", stub.applies)
+	}
+	if stub.lastID != "" {
+		t.Fatalf("Apply after config change got id %q, want empty", stub.lastID)
+	}
+}
+
+func TestHTTPRouteWatcher_DeleteRespectsFingerprint(t *testing.T) {
+	ctx := context.Background()
+
+	for _, tc := range []struct {
+		name        string
+		swap        bool
+		deleteErr   error
+		wantDeletes int
+		wantLastID  string
+	}{
+		{name: "matching fingerprint deletes", wantDeletes: 1, wantLastID: "id-stub"},
+		{name: "swapped fingerprint skips delete", swap: true, wantDeletes: 0, wantLastID: ""},
+		{
+			name:        "not-found delete is success",
+			deleteErr:   probe.ErrNotFound,
+			wantDeletes: 1,
+			wantLastID:  "id-stub",
+		},
+		{
+			name:        "permanent delete still drops finalizer",
+			deleteErr:   fmt.Errorf("%w: http 401", probe.ErrPermanent),
+			wantDeletes: 1,
+			wantLastID:  "id-stub",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			route := &gatewayv1.HTTPRoute{
+				Name:        "del",
+				Namespace:   "default",
+				Finalizers:  []string{finalizerName},
+				Annotations: map[string]string{triggerAnnotation: "true"},
+				Spec: gatewayv1.HTTPRouteSpec{
+					Hostnames: []gatewayv1.Hostname{"del.example.com"},
+				},
+			}
+
+			env := newTestEnv(t, route)
+			req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(route)}
+
+			stub := &stubProvider{name: "stub", fp: "stub@http://a", deleteErr: tc.deleteErr}
+			env.reconciler.Provider = stub
+
+			if _, err := env.reconciler.Reconcile(ctx, req); err != nil {
+				t.Fatalf("initial reconcile: %v", err)
+			}
+			if stub.applies != 1 {
+				t.Fatalf("Apply called %d times on initial sync, want 1", stub.applies)
+			}
+
+			var synced gatewayv1.HTTPRoute
+			if err := env.client.Get(ctx, req.NamespacedName, &synced); err != nil {
+				t.Fatalf("get synced route: %v", err)
+			}
+			if got := synced.Annotations[providerAnnotation]; got != "stub@http://a" {
+				t.Fatalf("stored fingerprint = %q, want %q", got, "stub@http://a")
+			}
+			if got := synced.Annotations[externalIDAnnotation]; got != "id-stub" {
+				t.Fatalf("stored external id = %q, want %q", got, "id-stub")
+			}
+
+			if tc.swap {
+				stub.fp = "stub@http://b"
+			}
+			delete(synced.Annotations, triggerAnnotation)
+			if err := env.client.Update(ctx, &synced); err != nil {
+				t.Fatalf("unregister route: %v", err)
+			}
+
+			if _, err := env.reconciler.Reconcile(ctx, req); err != nil {
+				t.Fatalf("delete reconcile (id=%q, providerErr=%v) = %v, want nil", tc.wantLastID, tc.deleteErr, err)
+			}
+			if stub.deletes != tc.wantDeletes {
+				t.Fatalf("Delete called %d times, want %d", stub.deletes, tc.wantDeletes)
+			}
+			if stub.lastID != tc.wantLastID {
+				t.Fatalf("Delete got id %q, want %q", stub.lastID, tc.wantLastID)
+			}
+
+			var after gatewayv1.HTTPRoute
+			if err := env.client.Get(ctx, req.NamespacedName, &after); err != nil {
+				t.Fatalf("get route after delete: %v", err)
+			}
+			if len(after.Finalizers) != 0 {
+				t.Fatalf("finalizers after delete = %v, want none", after.Finalizers)
+			}
+			for _, a := range []string{providerAnnotation, externalIDAnnotation, checksumAnnotation} {
+				if v, ok := after.Annotations[a]; ok {
+					t.Fatalf("annotation %s = %q survived cleanup", a, v)
+				}
+			}
+		})
 	}
 }
 
@@ -204,7 +386,7 @@ func TestHTTPRouteWatcher_AnnotationRemoved_CleansUpFinalizer(t *testing.T) {
 	}
 
 	events := env.recordedEvents()
-	if len(events) != 1 || events[0].Event != eventDeleted {
+	if len(events) != 1 || events[0].Event != "DELETED" {
 		t.Fatalf("expected 1 DELETED event on unregister, got: %+v", events)
 	}
 
@@ -288,7 +470,7 @@ func TestHTTPRouteWatcher_ErrorsAndAuth(t *testing.T) {
 				Finalizers:  []string{finalizerName},
 				Annotations: map[string]string{triggerAnnotation: "true"},
 			},
-			overrideURL:       "://invalid-url",
+			overrideURL:       "http://127.0.0.1:1",
 			wantErr:           true,
 			wantFinalizerKept: true,
 		},
@@ -341,7 +523,7 @@ func TestHTTPRouteWatcher_ErrorsAndAuth(t *testing.T) {
 				Annotations: map[string]string{triggerAnnotation: "true"},
 			},
 			apiStatusCode:     http.StatusNotFound,
-			wantErr:           true,
+			wantErr:           false,
 			wantFinalizerKept: true,
 		},
 	}
@@ -365,10 +547,15 @@ func TestHTTPRouteWatcher_ErrorsAndAuth(t *testing.T) {
 			}
 
 			env.statusCode = tc.apiStatusCode
-			env.reconciler.APIToken = tc.apiToken
+			url := env.serverURL
 			if tc.overrideURL != "" {
-				env.reconciler.ExternalAPIURL = tc.overrideURL
+				url = tc.overrideURL
 			}
+			p, err := webhook.New(probe.Config{BaseURL: url, Token: tc.apiToken})
+			if err != nil {
+				t.Fatalf("failed to rebuild provider: %v", err)
+			}
+			env.reconciler.Provider = p
 
 			if tc.deleteBeforeSync && tc.route != nil {
 				if err := env.client.Delete(ctx, tc.route); err != nil {
@@ -376,7 +563,7 @@ func TestHTTPRouteWatcher_ErrorsAndAuth(t *testing.T) {
 				}
 			}
 
-			_, err := env.reconciler.Reconcile(ctx, req)
+			_, err = env.reconciler.Reconcile(ctx, req)
 			if (err != nil) != tc.wantErr {
 				t.Fatalf("Reconcile() error = %v, wantErr %v", err, tc.wantErr)
 			}
@@ -487,6 +674,18 @@ func TestRouteEventFilter(t *testing.T) {
 	trackedWithFinalizer := tracked.DeepCopy()
 	trackedWithFinalizer.Finalizers = []string{finalizerName}
 
+	trackedLabelAdded := tracked.DeepCopy()
+	trackedLabelAdded.Labels = map[string]string{"team": "core"}
+
+	trackedLabelChanged := trackedLabelAdded.DeepCopy()
+	trackedLabelChanged.Labels["team"] = "platform"
+
+	trackedLabelRemoved := trackedLabelAdded.DeepCopy()
+	trackedLabelRemoved.Labels = nil
+
+	untrackedLabelChanged := untracked.DeepCopy()
+	untrackedLabelChanged.Labels = map[string]string{"team": "core"}
+
 	if pred.Create(event.CreateEvent{Object: nil}) {
 		t.Error("expected nil CreateEvent to be filtered out")
 	}
@@ -497,7 +696,7 @@ func TestRouteEventFilter(t *testing.T) {
 		t.Error("expected tracked CreateEvent to pass")
 	}
 	if !pred.Delete(event.DeleteEvent{Object: tracked}) {
-		t.Error("expected DeleteEvent to be skipped")
+		t.Error("expected tracked DeleteEvent to pass")
 	}
 	if !pred.Generic(event.GenericEvent{Object: tracked}) {
 		t.Error("expected tracked GenericEvent to pass")
@@ -545,6 +744,36 @@ func TestRouteEventFilter(t *testing.T) {
 			newObj: trackedWithFinalizer,
 			want:   true,
 		},
+		{
+			name:   "passes when a label is added",
+			oldObj: tracked,
+			newObj: trackedLabelAdded,
+			want:   true,
+		},
+		{
+			name:   "passes when a label value changes",
+			oldObj: trackedLabelAdded,
+			newObj: trackedLabelChanged,
+			want:   true,
+		},
+		{
+			name:   "passes when a label is removed",
+			oldObj: trackedLabelAdded,
+			newObj: trackedLabelRemoved,
+			want:   true,
+		},
+		{
+			name:   "ignores label change on untracked route",
+			oldObj: untracked,
+			newObj: untrackedLabelChanged,
+			want:   false,
+		},
+		{
+			name:   "ignores update when labels are unchanged",
+			oldObj: trackedLabelAdded,
+			newObj: trackedLabelAdded.DeepCopy(),
+			want:   false,
+		},
 	}
 
 	for _, tc := range updateTests {
@@ -557,5 +786,53 @@ func TestRouteEventFilter(t *testing.T) {
 				t.Errorf("Update() = %v, want %v", got, tc.want)
 			}
 		})
+	}
+}
+
+func TestHTTPRouteWatcher_PermanentApplyErrorRequeues(t *testing.T) {
+	ctx := context.Background()
+
+	route := &gatewayv1.HTTPRoute{
+		Name:        "perm",
+		Namespace:   "default",
+		Finalizers:  []string{finalizerName},
+		Annotations: map[string]string{triggerAnnotation: "true"},
+		Spec: gatewayv1.HTTPRouteSpec{
+			Hostnames: []gatewayv1.Hostname{"perm.example.com"},
+		},
+	}
+
+	env := newTestEnv(t, route)
+	req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(route)}
+
+	stub := &stubProvider{
+		name:     "stub",
+		fp:       "stub@http://a",
+		applyErr: fmt.Errorf("%w: http 401", probe.ErrPermanent),
+	}
+	env.reconciler.Provider = stub
+
+	res, err := env.reconciler.Reconcile(ctx, req)
+	if err != nil {
+		t.Fatalf("permanent error must not be returned to controller-runtime: %v", err)
+	}
+	if want := 5 * time.Minute; res.RequeueAfter != want {
+		t.Fatalf("RequeueAfter = %v, want %v", res.RequeueAfter, want)
+	}
+	if stub.applies != 1 {
+		t.Fatalf("Apply called %d times, want 1", stub.applies)
+	}
+
+	var after gatewayv1.HTTPRoute
+	if err := env.client.Get(ctx, req.NamespacedName, &after); err != nil {
+		t.Fatalf("get route: %v", err)
+	}
+	for _, a := range []string{checksumAnnotation, providerAnnotation, externalIDAnnotation} {
+		if v, ok := after.Annotations[a]; ok {
+			t.Fatalf("annotation %s = %q written despite failed apply", a, v)
+		}
+	}
+	if len(after.Finalizers) != 1 {
+		t.Fatalf("finalizers = %v, want the route still held", after.Finalizers)
 	}
 }
