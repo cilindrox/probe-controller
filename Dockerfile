@@ -5,12 +5,10 @@ ARG VERSION=dev
 
 WORKDIR /app
 
-COPY go.mod go.mod
-COPY go.sum go.sum
+COPY go.mod go.sum ./
 RUN go mod download
 
-COPY main.go main.go
-COPY controllers/ controllers/
+COPY . .
 
 RUN CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH} \
   go build -a -ldflags "-s -w -X main.version=${VERSION}" -o probe-controller main.go
