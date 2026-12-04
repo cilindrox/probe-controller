@@ -19,7 +19,7 @@ permissions:
 jobs:
   lint:
     name: Test and Lint App
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     permissions:
       contents: read
 
